@@ -7,7 +7,7 @@
 Нужны Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) и браузер.
 
 ```sh
-git clone <адрес-репозитория> chat-sync
+git clone https://github.com/catoffeine/CodexChatSync.git chat-sync
 cd chat-sync
 uv run --no-project install.py
 chat-sync config
