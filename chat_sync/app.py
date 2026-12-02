@@ -2,21 +2,26 @@
 
 from collections import Counter
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import hmac
+import os
 from pathlib import Path
 import secrets
+from shlex import quote
+import sqlite3
 from threading import Lock, Thread
 from time import monotonic, time
 from types import MappingProxyType
 
 from flask import Flask, abort, jsonify, render_template, request
 
-from .projects import OpenProjectError, open_project_folder, project_location
-from .sessions import Session, local_rollout_paths, read_session, zstd
+from .continuation import fork_branch
+from .projects import OpenProjectError, ProjectFolders, open_project_folder, project_location, resolve_project_folder
+from .sessions import Session, local_rollout_paths, read_session, rollout_history, zstd
 from .sync import Library, SyncError, probe_cloud
 
 
-SYNC_ACTIONS = ("refresh", "publish", "publish-shared", "unpublish", "delete")
+SYNC_ACTIONS = ("sync", "refresh", "publish", "publish-shared", "unpublish", "delete")
 DELETE_HOLD_SECONDS = 2
 DELETE_HOLD_EXPIRY = 30
 
@@ -34,6 +39,16 @@ class Snapshot:
     owners: dict[str, tuple[str, ...]]
     skipped: int
     cloud_known: bool
+    branches: dict[str, tuple[tuple[str, Session], ...]]
+
+    def versions(self, session: Session) -> tuple[tuple[str, Session], ...]:
+        return self.branches.get(session.id, (("local", session),))
+
+    def preferred(self, session: Session) -> Session:
+        return self.versions(session)[0][1]
+
+    def updated(self, session: Session) -> float:
+        return max(item.updated for _, item in self.versions(session))
 
 
 class Catalog:
@@ -41,19 +56,21 @@ class Catalog:
         self.home = codex_home
         self.library = library
         self.parsed = {}
+        self.histories = {}
 
     def scan(self) -> Snapshot:
         files = self.library.read_index()
-        sources = [(path, self.library.device, True) for path in local_rollout_paths(self.home)]
+        sources = [(path, self.library.device, True, "local") for path in local_rollout_paths(self.home)]
         for entry in files.values():
             path = self.library.cache_path(entry)
             if path.is_file():
-                sources.append((path, entry.device, False))
+                sources.append((path, entry.device, False, sha256(entry.key.encode()).hexdigest()))
 
         parsed = {}
         sessions = {}
+        candidates = {}
         skipped = 0
-        for path, device, local in sources:
+        for path, device, local, source in sources:
             if path.is_symlink():
                 continue
             try:
@@ -66,10 +83,39 @@ class Catalog:
             if not session:
                 continue
             parsed[version] = session
+            candidates.setdefault(session.id, []).append((source, session, version))
             previous = sessions.get(session.id)
             if not previous or (session.local, session.updated) > (previous.local, previous.updated):
                 sessions[session.id] = session
         self.parsed = parsed
+
+        branches = {}
+        histories = {}
+        for identifier, versions in candidates.items():
+            canonical = sessions[identifier]
+            versions = [item for item in versions if not item[1].local or item[1] is canonical]
+            if len(versions) == 1:
+                source, session, _ = versions[0]
+                if source != "local":
+                    branches[identifier] = ((source, session),)
+                continue
+            versions.sort(key=lambda item: (not item[1].local, -item[1].updated, item[0]))
+            distinct = {}
+            for source, session, signature in versions:
+                try:
+                    history = self.histories.get(signature) or rollout_history(session.path, identifier)
+                except (OSError, EOFError, ValueError, zstd.ZstdError):
+                    history = None
+                histories[signature] = history
+                distinct.setdefault(history or source, (source, session))
+            branches[identifier] = tuple(
+                item for history, item in distinct.items()
+                if not isinstance(history, bytes) or not any(
+                    isinstance(other, bytes) and len(other) > len(history) and other.startswith(history)
+                    for other in distinct
+                )
+            )
+        self.histories = histories
 
         owners = {}
         for file in files.values():
@@ -79,6 +125,7 @@ class Catalog:
             MappingProxyType({key: tuple(sorted(devices)) for key, devices in owners.items()}),
             skipped,
             self.library.index.is_file(),
+            MappingProxyType(branches),
         )
 
 
@@ -86,11 +133,13 @@ class Coordinator:
     def __init__(self, catalog: Catalog):
         self.catalog = catalog
         self.lock = Lock()
+        self.continuation_lock = Lock()
         try:
             self.snapshot = catalog.scan()
             self.job = {"running": False, "text": "", "error": False}
         except (OSError, SyncError):
-            self.snapshot = Snapshot(MappingProxyType({}), MappingProxyType({}), 0, False)
+            empty = MappingProxyType({})
+            self.snapshot = Snapshot(empty, empty, 0, False, empty)
             self.job = {"running": False, "text": "Не удалось открыть локальную библиотеку.", "error": True}
         self.thread = None
         self.sync = None
@@ -155,11 +204,12 @@ class Coordinator:
 
     def start(self, action: str, identifiers: list[str], delete_hold: str | None = None):
         with self.lock:
-            if self.job["running"]:
+            if self.job["running"] or self.continuation_lock.locked():
                 return "Другая операция уже выполняется.", 409
             sessions = self.snapshot.sessions
             device = self.catalog.library.device
-            if action == "publish" and any(identifier not in sessions or not sessions[identifier].local for identifier in identifiers):
+            if action in ("publish", "sync") and any(
+                    identifier not in sessions or not sessions[identifier].local for identifier in identifiers):
                 return "Выберите локальные сессии.", 400
             if action == "unpublish" and any(device not in self.snapshot.owners.get(identifier, ()) for identifier in identifiers):
                 return "Выберите сессии, опубликованные с этого устройства.", 400
@@ -173,7 +223,7 @@ class Coordinator:
                     return "Выбранные чаты больше недоступны для удаления.", 409
                 plan = hold[0]
             self.set_job({"running": True, "text": "Подготовка…", "error": False, "action": action, "finished_at": None})
-            self.thread = Thread(target=self.run, args=(action, identifiers, sessions, plan))
+            self.thread = Thread(target=self.run, args=(action, identifiers, plan))
             self.thread.start()
         return "", 202
 
@@ -181,22 +231,20 @@ class Coordinator:
         with self.lock:
             self.set_job({**self.job, "text": text})
 
-    def run(self, action: str, identifiers: list[str], sessions: dict[str, Session], plan: DeletePlan | None):
+    def run(self, action: str, identifiers: list[str], plan: DeletePlan | None):
         library = self.catalog.library
         text = "Локальные сессии обновлены"
         error = False
         try:
             if action == "refresh":
-                text = library.refresh({identifier for identifier, session in sessions.items() if session.local}, self.progress)
-            elif action == "publish":
+                text = library.refresh(self.progress)
+            elif action in ("sync", "publish", "publish-shared"):
                 latest = self.catalog.scan().sessions
                 if any(identifier not in latest or not latest[identifier].local for identifier in identifiers):
                     raise SyncError("Исходная сессия перемещена или недоступна. Перечитайте локальные чаты.")
-                text = library.publish([latest[identifier] for identifier in identifiers], self.progress)
-            elif action == "publish-shared":
-                latest = self.catalog.scan().sessions
-                text = library.publish([session for session in latest.values() if session.local],
-                                       self.progress, existing_only=True)
+                copies = ([latest[identifier] for identifier in identifiers] if identifiers
+                          else [session for session in latest.values() if session.local])
+                text = library.synchronize(copies, self.progress, selected=bool(identifiers))
             elif action == "unpublish":
                 text = library.unpublish(set(identifiers), self.progress)
             elif plan is not None:
@@ -252,19 +300,22 @@ class Coordinator:
             self.thread.join()
 
 
-def summary(session: Session, owners: tuple[str, ...], device: str) -> dict:
+def summary(session: Session, snapshot: Snapshot, device: str) -> dict:
+    owners = snapshot.owners.get(session.id, ())
+    canonical = snapshot.sessions[session.id]
     return {
         "id": session.id,
         "title": session.title,
-        "project": session.project,
-        "project_key": session.project_key,
+        "project": canonical.project,
+        "project_key": canonical.project_key,
         "device": session.device,
-        "local": session.local,
+        "local": canonical.local,
+        "branch_count": len(snapshot.versions(canonical)),
         "date": session.date,
-        "updated": session.updated,
+        "updated": snapshot.updated(canonical),
         "owners": owners,
         "can_remove": device in owners,
-        "can_delete": session.local or device in owners,
+        "can_delete": canonical.local or device in owners,
     }
 
 
@@ -286,8 +337,13 @@ def create_app(codex_home: Path, library: Library) -> Flask:
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=64_000)
     coordinator = Coordinator(Catalog(codex_home, library))
+    folders = ProjectFolders(library.root)
     app.extensions["coordinator"] = coordinator
     token = secrets.token_urlsafe(32)
+
+    @app.errorhandler(sqlite3.Error)
+    def folder_settings_error(error):
+        return jsonify(error="Не удалось открыть или сохранить настройки папок проектов."), 503
 
     @app.before_request
     def require_local_client():
@@ -315,13 +371,13 @@ def create_app(codex_home: Path, library: Library) -> Flask:
     @app.get("/api/library")
     def list_sessions():
         snapshot, job = coordinator.state()
-        ordered = sorted(snapshot.sessions.values(), key=lambda item: (-item.updated, item.id))
+        ordered = sorted(snapshot.sessions.values(), key=lambda item: (-snapshot.updated(item), item.id))
         counts = Counter(item.project_key for item in ordered)
         latest_sessions = {}
         for item in ordered:
             latest_sessions.setdefault(item.project_key, item)
         latest_first = sorted(latest_sessions.values(),
-                              key=lambda item: (-item.updated, item.project.casefold(), item.project_key))
+                              key=lambda item: (-snapshot.updated(item), item.project.casefold(), item.project_key))
         projects = [
             {"key": item.project_key, "name": item.project, "count": counts[item.project_key]}
             for item in latest_first
@@ -329,13 +385,14 @@ def create_app(codex_home: Path, library: Library) -> Flask:
         terms = request.args.get("q", "")[:400].casefold().split()
         return jsonify(
             projects=projects,
-            sessions=[summary(item, snapshot.owners.get(item.id, ()), library.device)
-                      for item in ordered if matches(item, terms)],
+            sessions=[summary(snapshot.preferred(item), snapshot, library.device) for item in ordered if any(
+                matches(version, terms) for _, version in snapshot.versions(item)
+            )],
             total=len(ordered),
             skipped=snapshot.skipped,
-            local_count=sum(item.local for item in ordered),
+            local_count=sum(item.local for item in snapshot.sessions.values()),
             peer_count=sum(not item.local or any(owner != library.device for owner in snapshot.owners.get(item.id, ()))
-                           for item in ordered),
+                           for item in snapshot.sessions.values()),
             shared_count=sum(library.device in owners for owners in snapshot.owners.values()),
             cloud_known=snapshot.cloud_known,
             job=job,
@@ -352,11 +409,19 @@ def create_app(codex_home: Path, library: Library) -> Flask:
         if not isinstance(key, str) or not key:
             return jsonify(error="Укажите проект."), 400
         snapshot, _ = coordinator.state()
-        location = project_location(snapshot.sessions.values(), key)
+        sessions = snapshot.sessions.values()
+        location = project_location(sessions, key, folders.get(key))
         if location is None:
             return jsonify(error="Проект отсутствует в локальной библиотеке."), 404
         if request.method == "GET":
             return jsonify(asdict(location))
+        if "cwd" in body:
+            try:
+                folder = None if body["cwd"] is None else resolve_project_folder(body["cwd"])
+            except ValueError as error:
+                return jsonify(error=str(error)), 400
+            folders.set(key, folder)
+            return jsonify(asdict(project_location(sessions, key, str(folder) if folder is not None else None)))
         if not location.can_open:
             return jsonify(error="Локальная папка проекта недоступна."), 409
         try:
@@ -368,14 +433,63 @@ def create_app(codex_home: Path, library: Library) -> Flask:
     @app.get("/api/chats/<identifier>")
     def chat(identifier):
         snapshot, _ = coordinator.state()
-        session = snapshot.sessions.get(identifier)
-        if session is None:
+        canonical = snapshot.sessions.get(identifier)
+        if canonical is None:
             return jsonify(error="Сессия отсутствует в локальной библиотеке."), 404
+        versions = snapshot.versions(canonical)
+        branch = request.args.get("branch")
+        source, session = next((item for item in versions if item[0] == branch), versions[0])
+        location = project_location(snapshot.sessions.values(), canonical.project_key, folders.get(canonical.project_key))
         return jsonify(
-            **summary(session, snapshot.owners.get(identifier, ()), library.device),
+            **summary(session, snapshot, library.device),
             cwd=session.cwd,
+            local_folder=location.path if location and (location.can_open or location.manual) else "",
+            branch=source,
+            source_local=session.local,
+            branches=[{"id": key, "device": item.device, "local": item.local, "updated": item.updated}
+                      for key, item in versions],
             messages=[asdict(message) for message in session.messages],
         )
+
+    @app.post("/api/chats/<identifier>/continue")
+    def continue_chat(identifier):
+        with coordinator.lock:
+            if coordinator.job["running"] or not coordinator.continuation_lock.acquire(blocking=False):
+                return jsonify(error="Дождитесь завершения текущей операции."), 409
+            snapshot = coordinator.snapshot
+        try:
+            body = request.get_json(silent=True)
+            source = body.get("branch") if isinstance(body, dict) else None
+            canonical = snapshot.sessions.get(identifier)
+            if not canonical or not isinstance(source, str):
+                return jsonify(error="Выберите существующую ветку."), 400
+            session = dict(snapshot.versions(canonical)).get(source)
+            if not session:
+                return jsonify(error="Эта ветка обновилась. Откройте чат заново."), 409
+            folder = body.get("cwd")
+            if folder is None:
+                location = project_location(snapshot.sessions.values(), canonical.project_key,
+                                            folders.get(canonical.project_key))
+                folder = location.path if location and location.can_open else ""
+            try:
+                cwd = resolve_project_folder(folder)
+            except ValueError as error:
+                return jsonify(error=str(error)), 400
+            new_id = fork_branch(codex_home, session, cwd)
+            # Codex has already persisted the fork, so a failed scan must not turn it into a failed import.
+            try:
+                updated = coordinator.catalog.scan()
+            except (OSError, SyncError):
+                pass
+            else:
+                with coordinator.lock:
+                    coordinator.snapshot = updated
+            directory = "'" + str(cwd).replace("'", "''") + "'" if os.name == "nt" else quote(str(cwd))
+            return jsonify(id=new_id, command=f"codex resume -C {directory} {new_id}"), 201
+        except SyncError as error:
+            return jsonify(error=str(error)), 409
+        finally:
+            coordinator.continuation_lock.release()
 
     @app.get("/api/cloud")
     def get_cloud():

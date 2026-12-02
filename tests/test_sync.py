@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -49,6 +50,11 @@ def write_fixture(path, first_line, cwd, origin, timestamp=TIMESTAMP, parent=Non
     content = "".join(json.dumps({"type": kind, "payload": payload, "timestamp": timestamp}) + "\n"
                       for kind, payload in records).encode()
     path.write_bytes(zstd.compress(content) if path.name.endswith(".zst") else content)
+
+
+def continued_version(data, text, timestamp):
+    record = {"type": "event_msg", "timestamp": timestamp, "payload": {"type": "user_message", "message": text}}
+    return data + (json.dumps(record) + "\n").encode()
 
 
 class ProjectTest(unittest.TestCase):
@@ -182,7 +188,7 @@ class LocalCryptTest(unittest.TestCase):
         self.assertIn("сессий — 1, устройств — 1", cloud["result"]["crypt"]["text"])
 
         receiving = Library(self.root / "receiving", "mac", self.rclone)
-        receiving.refresh(set(), lambda _: None)
+        receiving.refresh(lambda _: None)
         old_copy = receiving.cache_path(receiving.read_index()[key])
         self.assertTrue(old_copy.is_file())
 
@@ -196,7 +202,7 @@ class LocalCryptTest(unittest.TestCase):
 
         self.job("publish", [ARCH_ID])
         self.assertEqual(set(self.rclone.list_files()), {key})
-        receiving.refresh(set(), lambda _: None)
+        receiving.refresh(lambda _: None)
         new_copy = receiving.cache_path(receiving.read_index()[key])
         self.assertEqual(new_copy.read_bytes(), continued.read_bytes())
         self.assertFalse(old_copy.exists())
@@ -270,14 +276,138 @@ class LocalCryptTest(unittest.TestCase):
                                      "payload": {"type": "user_message", "message": "Проверка новой версии"}}) + "\n")
         with patch.object(self.rclone, "upload", wraps=self.rclone.upload) as upload:
             self.job("publish-shared")
-        self.assertCountEqual([call.args[1] for call in upload.call_args_list], existing)
+        self.assertEqual([next(key for key in existing if UNSELECTED_ID in key)],
+                         [call.args[1] for call in upload.call_args_list])
         stored = self.rclone.list_files()
         self.assertEqual(set(stored), existing | {peer_key})
         updated = next(file for file in stored.values() if file.id == UNSELECTED_ID)
         download = self.root / "updated.jsonl"
         self.rclone.download(updated, download)
         self.assertEqual(download.read_bytes(), current.read_bytes())
-        self.assertIn("Обновлено сессий: 2", self.client.get("/api/job", headers=self.headers).json["text"])
+        self.assertIn("Отправлено: 1", self.client.get("/api/job", headers=self.headers).json["text"])
+
+    def test_sync_uses_cloud_continuation_without_rewriting_local_rollout(self):
+        self.job("sync", [ARCH_ID])
+        base = zstd.decompress(self.original.read_bytes())
+        key = next(iter(self.rclone.list_files()))
+        cloud = self.root / rollout_name(ARCH_ID)
+        cloud.write_bytes(continued_version(base, "Облачное продолжение", "2026-12-02T09:00:00Z"))
+        self.rclone.upload(cloud, key)
+
+        with patch.object(self.rclone, "upload", wraps=self.rclone.upload) as upload:
+            self.job("sync")
+            upload.assert_not_called()
+        self.assertEqual(zstd.decompress(self.original.read_bytes()), base)
+        chat = self.client.get(f"/api/chats/{ARCH_ID}", headers=self.headers).json
+        self.assertEqual(chat["branch_count"], 1)
+        self.assertTrue(chat["local"])
+        self.assertFalse(chat["source_local"])
+        self.assertEqual(chat["messages"][-1]["text"], "Облачное продолжение")
+
+    def test_sync_ignores_json_formatting_and_never_overwrites_from_a_partial_record(self):
+        self.job("sync", [ARCH_ID])
+        key = next(iter(self.rclone.list_files()))
+        base = zstd.decompress(self.original.read_bytes())
+        reformatted = b"".join(
+            (json.dumps(json.loads(line), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+            for line in base.splitlines()
+        )
+        cloud = self.root / rollout_name(ARCH_ID)
+        cloud.write_bytes(reformatted)
+        self.rclone.upload(cloud, key)
+
+        with patch.object(self.rclone, "upload", wraps=self.rclone.upload) as upload:
+            self.job("sync")
+            chat = self.client.get(f"/api/chats/{ARCH_ID}", headers=self.headers).json
+            self.assertEqual(chat["branch_count"], 1)
+            self.original.write_bytes(zstd.compress(base + b'{"type":'))
+            self.job("sync")
+            state = self.client.get("/api/job", headers=self.headers).json
+            self.assertIn("файлов, которые не удалось сравнить: 1", state["text"])
+            upload.assert_not_called()
+
+    def test_sync_preserves_both_branches_and_continues_the_requested_one(self):
+        self.job("sync", [ARCH_ID])
+        base = zstd.decompress(self.original.read_bytes())
+        own = next(iter(self.rclone.list_files()))
+        local_version = continued_version(base, "Локальная ветка", "2026-12-02T11:00:00Z")
+        self.original.write_bytes(zstd.compress(local_version))
+        cloud = self.root / rollout_name(ARCH_ID)
+        cloud_version = continued_version(base, "Облачная ветка", "2026-12-02T12:00:00Z")
+        cloud.write_bytes(cloud_version)
+        peer = f"mac/sessions/{cloud.name}"
+        self.rclone.upload(cloud, peer)
+
+        self.job("sync")
+        self.assertEqual(set(self.rclone.list_files()), {own, peer})
+        files = self.rclone.list_files()
+        for name, expected in ((own, local_version), (peer, cloud_version)):
+            self.rclone.download(files[name], cloud)
+            self.assertEqual(cloud.read_bytes(), expected)
+
+        url = f"/api/chats/{ARCH_ID}"
+        local = self.client.get(url, headers=self.headers).json
+        self.assertEqual(local["messages"][-1]["text"], "Локальная ветка")
+        self.assertEqual(local["branch_count"], 2)
+        remote = next(branch for branch in local["branches"] if branch["device"] == "mac")
+        chosen = self.client.get(url, query_string={"branch": remote["id"]}, headers=self.headers).json
+        self.assertEqual(chosen["messages"][-1]["text"], "Облачная ветка")
+        search = self.client.get("/api/library?q=Облачная+ветка", headers=self.headers).json
+        self.assertEqual([item["id"] for item in search["sessions"]], [ARCH_ID])
+
+        with patch("chat_sync.app.fork_branch", return_value=MAC_ID) as fork:
+            response = self.client.post(url + "/continue", json={"branch": remote["id"], "cwd": str(self.root)},
+                                        headers=self.headers)
+            self.assertEqual(response.status_code, 201)
+            directory = f"'{self.root}'" if os.name == "nt" else quote(str(self.root))
+            self.assertEqual(response.json["command"], f"codex resume -C {directory} {MAC_ID}")
+            self.assertEqual(fork.call_args.args[1].path.read_bytes(), cloud_version)
+
+    def test_import_cloud_chat_into_an_explicit_local_folder(self):
+        source = self.root / "original project path"
+        source.mkdir()
+        write_fixture(self.peer, "Облачный чат", str(source), "git@example.test:demo/another-repo.git")
+        key = f"mac/sessions/{self.peer.name}"
+        self.rclone.upload(self.peer, key)
+        self.job("sync")
+        url = f"/api/chats/{MAC_ID}"
+        chat = self.client.get(url, headers=self.headers).json
+        self.assertEqual(chat["cwd"], str(source))
+        self.assertEqual(chat["local_folder"], "")
+
+        target = (self.root / "my project's clone").resolve()
+        target.mkdir()
+        branch = {"branch": chat["branch"]}
+        with patch("chat_sync.app.fork_branch", return_value=ARCH_ID) as fork:
+            for invalid in ({}, {"cwd": "relative/path"}, {"cwd": str(self.peer)},
+                            {"cwd": str(target / "missing")}, {"cwd": 1}):
+                with self.subTest(invalid=invalid):
+                    response = self.client.post(url + "/continue", json={**branch, **invalid}, headers=self.headers)
+                    self.assertEqual(response.status_code, 400)
+            fork.assert_not_called()
+            response = self.client.post(url + "/continue", json={**branch, "cwd": str(target)}, headers=self.headers)
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(fork.call_args.args[2], target)
+            directory = "'" + str(target).replace("'", "''") + "'" if os.name == "nt" else quote(str(target))
+            self.assertEqual(response.json["command"], f"codex resume -C {directory} {ARCH_ID}")
+
+    def test_sync_keeps_conflicting_cloud_copy_at_its_original_key(self):
+        self.job("sync", [ARCH_ID])
+        base = zstd.decompress(self.original.read_bytes())
+        own = next(iter(self.rclone.list_files()))
+        self.original.write_bytes(zstd.compress(continued_version(base, "Ветка на диске", TIMESTAMP)))
+        cloud = self.root / rollout_name(ARCH_ID)
+        cloud_version = continued_version(base, "Другая ветка в облаке", TIMESTAMP)
+        cloud.write_bytes(cloud_version)
+        self.rclone.upload(cloud, own)
+        with patch.object(self.rclone, "upload", wraps=self.rclone.upload) as upload:
+            self.job("sync")
+            upload.assert_not_called()
+        self.rclone.download(self.rclone.list_files()[own], cloud)
+        self.assertEqual(cloud.read_bytes(), cloud_version)
+        chat = self.client.get(f"/api/chats/{ARCH_ID}", headers=self.headers).json
+        self.assertEqual(chat["branch_count"], 2)
+        self.assertEqual({branch["local"] for branch in chat["branches"]}, {True, False})
 
     def test_cloud_check_displays_counts_only(self):
         key = f"mac/sessions/2026/12/02/{self.peer.name}"
@@ -541,7 +671,7 @@ class LocalCryptTest(unittest.TestCase):
         key = "git:example.test/demo/repo"
         route = "/api/project-folder"
         actual = self.client.get(route, query_string={"key": key}, headers=self.headers)
-        self.assertEqual(actual.json, {"path": str(checkout.resolve()), "local": True, "can_open": True})
+        self.assertEqual(actual.json, {"path": str(checkout.resolve()), "local": True, "can_open": True, "manual": False})
         with patch("chat_sync.app.open_project_folder") as opener:
             self.assertEqual(self.client.post(route, headers=self.headers, json={"key": "/tmp"}).status_code, 404)
             self.assertEqual(self.client.post(route, headers=self.headers, json={"path": "/tmp"}).status_code, 400)
@@ -556,10 +686,49 @@ class LocalCryptTest(unittest.TestCase):
         key = "git:example.test/peer/remote"
         route = "/api/project-folder"
         actual = self.client.get(route, query_string={"key": key}, headers=self.headers)
-        self.assertEqual(actual.json, {"path": saved_path, "local": False, "can_open": False})
+        self.assertEqual(actual.json, {"path": saved_path, "local": False, "can_open": False, "manual": False})
         with patch("chat_sync.app.open_project_folder") as opener:
             self.assertEqual(self.client.post(route, headers=self.headers, json={"key": key}).status_code, 409)
             opener.assert_not_called()
+
+    def test_project_folder_override_survives_restart_and_can_be_reset(self):
+        old = (self.root / "original clone").resolve()
+        new = (self.root / "new clone").resolve()
+        old.mkdir()
+        new.mkdir()
+        (old / ".git").mkdir()
+        origin = "git@example.test:demo/repo.git"
+        write_fixture(self.original, "Локальный чат", str(old), origin)
+        self.rclone.upload(self.peer, f"mac/sessions/{self.peer.name}")
+        self.job("sync")
+        key = "git:example.test/demo/repo"
+        body = {"key": key}
+        route = "/api/project-folder"
+        chat_url = f"/api/chats/{MAC_ID}"
+        self.assertEqual(self.client.get(chat_url, headers=self.headers).json["local_folder"], str(old))
+        self.assertEqual(self.client.post(route, headers=self.headers, json={**body, "cwd": "missing"}).status_code, 400)
+        saved = self.client.post(route, headers=self.headers, json={**body, "cwd": str(new)})
+        self.assertEqual(saved.json, {"path": str(new), "local": True, "can_open": True, "manual": True})
+
+        restarted = create_app(self.home, Library(self.library.root, "arch", self.rclone)).test_client()
+        token = re.search(rb'name="chat-sync-token" content="([^"]+)"', restarted.get("/").data)[1].decode()
+        headers = {"X-Chat-Sync-Token": token}
+        chat = restarted.get(chat_url, headers=headers).json
+        self.assertEqual(chat["local_folder"], str(new))
+        self.assertEqual(restarted.get(f"/api/chats/{ARCH_ID}", headers=headers).json["cwd"], str(old))
+        with patch("chat_sync.app.open_project_folder") as opener:
+            self.assertEqual(restarted.post(route, headers=headers, json=body).status_code, 200)
+            opener.assert_called_once_with(str(new))
+        with patch("chat_sync.app.fork_branch", return_value=UNSELECTED_ID) as fork:
+            response = restarted.post(chat_url + "/continue", headers=headers, json={"branch": chat["branch"]})
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(fork.call_args.args[2], new)
+
+        new.rmdir()
+        stale = restarted.get(route, query_string=body, headers=headers)
+        self.assertEqual(stale.json, {"path": str(new), "local": True, "can_open": False, "manual": True})
+        reset = restarted.post(route, headers=headers, json={**body, "cwd": None})
+        self.assertEqual(reset.json, {"path": str(old), "local": True, "can_open": True, "manual": False})
 
     def test_api_requires_token_and_local_host(self):
         self.assertEqual(self.client.get("/api/library").status_code, 403)

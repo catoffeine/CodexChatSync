@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -81,6 +82,30 @@ def open_rollout(path: Path):
     if path.name.endswith(".zst"):
         return zstd.open(path, "rb")
     return path.open("rb")
+
+
+def rollout_history(path: Path, identifier: str) -> bytes:
+    """Return fixed-width record hashes so prefix tests respect JSONL record boundaries."""
+    records = bytearray()
+    with open_rollout(path) as file:
+        for line in file:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("Invalid rollout record")
+            if record.get("type") == "session_meta":
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid rollout metadata")
+                meta = payload.get("meta", payload)
+                if not isinstance(meta, dict) or meta.get("id", identifier) != identifier:
+                    raise ValueError("Rollout ID mismatch")
+            canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            records.extend(sha256(canonical.encode()).digest())
+    if not records:
+        raise ValueError("Empty rollout")
+    return bytes(records)
 
 
 def project_identity(cwd: str, origin: str) -> tuple[str, str]:

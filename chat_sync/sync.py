@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from time import time
 
-from .sessions import Session, local_rollout_paths, open_rollout, rollout_id, upload_name, zstd
+from .sessions import Session, local_rollout_paths, open_rollout, rollout_history, rollout_id, upload_name, zstd
 
 
 REMOTE = "codex-crypt"
@@ -238,14 +238,10 @@ class Library:
         identity = json.dumps([entry.key, entry.size, entry.modified]).encode()
         return self.cache / hashlib.sha256(identity).hexdigest() / entry.filename
 
-    def refresh(self, local_ids: set[str], progress) -> str:
+    def receive(self, progress) -> tuple[dict[str, RemoteFile], int]:
         self.transport.verify_remote()
         files = self.transport.list_files()
-        targets = [
-            entry for entry in files.values()
-            if not (entry.device == self.device and entry.id in local_ids)
-            and not self.cache_path(entry).is_file()
-        ]
+        targets = [entry for entry in files.values() if not self.cache_path(entry).is_file()]
         for number, entry in enumerate(targets, 1):
             progress(f"Получение сессий · {number} из {len(targets)}")
             destination = self.cache_path(entry)
@@ -259,7 +255,11 @@ class Library:
                 os.replace(staging, destination)
         self.save_index(files)
         self.clean_cache(files)
-        return f"Облако обновлено · получено сессий: {len(targets)}"
+        return files, len(targets)
+
+    def refresh(self, progress) -> str:
+        _, received = self.receive(progress)
+        return f"Облако обновлено · получено копий: {received}"
 
     def clean_cache(self, files: dict[str, RemoteFile]):
         active = {self.cache_path(entry).parent for entry in files.values()}
@@ -276,36 +276,52 @@ class Library:
         self.save_index(current)
         return current
 
-    def publish(self, sessions: list[Session], progress, *, existing_only: bool = False) -> str:
-        current = self.own_files()
-        existing = {}
-        for key in sorted(current, key=lambda key: (key.endswith(".zst"), key)):
-            entry = current[key]
-            if entry.device == self.device:
-                existing.setdefault(entry.id, key)
-        if existing_only:
-            sessions = [session for session in sessions if session.id in existing]
-            if not sessions:
-                return "Нет опубликованных чатов с локальными исходниками."
-        operation = "Обновление" if existing_only else "Публикация"
+    def synchronize(self, sessions: list[Session], progress, *, selected: bool = False) -> str:
+        current, received = self.receive(progress)
+        copies = {}
+        for entry in sorted(current.values(), key=lambda entry: (entry.key.endswith(".zst"), entry.key)):
+            copies.setdefault(entry.id, []).append(entry)
+        if not selected:
+            owned = {entry.id for entry in current.values() if entry.device == self.device}
+            sessions = [session for session in sessions if session.id in owned]
+        sent = conflicts = skipped = 0
         for number, session in enumerate(sessions, 1):
             if not session.local or session.device != self.device or rollout_id(session.path.name) != session.id:
                 raise SyncError("Публиковать можно только исходные сессии этого устройства.")
-            progress(f"{operation} сессий · {number} из {len(sessions)}")
-            key = existing.get(session.id) or f"{self.device}/sessions/{upload_name(session.path)}"
+            progress(f"Сравнение сессий · {number} из {len(sessions)}")
+            cloud = copies.get(session.id, ())
+            key = next((entry.key for entry in cloud if entry.device == self.device),
+                       f"{self.device}/sessions/{upload_name(session.path)}")
             with tempfile.TemporaryDirectory(dir=self.root) as temporary:
                 staging = Path(temporary) / PurePosixPath(key).name
-                if key.endswith(".zst"):
-                    with open_rollout(session.path) as source, zstd.open(staging, "wb") as target:
+                try:
+                    target = zstd.open(staging, "wb") if key.endswith(".zst") else staging.open("wb")
+                    with target, open_rollout(session.path) as source:
                         shutil.copyfileobj(source, target)
-                else:
-                    with open_rollout(session.path) as source, staging.open("wb") as target:
-                        shutil.copyfileobj(source, target)
+                    local_history = rollout_history(staging, session.id)
+                    cloud_histories = [rollout_history(self.cache_path(entry), entry.id) for entry in cloud]
+                except (OSError, EOFError, ValueError, zstd.ZstdError):
+                    skipped += 1
+                    continue
+                divergent = [entry for entry, history in zip(cloud, cloud_histories)
+                             if not local_history.startswith(history) and not history.startswith(local_history)]
+                if divergent:
+                    conflicts += 1
+                if any(entry.key == key for entry in divergent):
+                    continue
+                if any(history.startswith(local_history) for history in cloud_histories):
+                    continue
                 self.transport.upload(staging, key)
                 current[key] = RemoteFile(key, staging.stat().st_size, "")
                 self.save_index(current)
-        completed = "Обновлено" if existing_only else "Опубликовано"
-        return f"{completed} сессий: {len(sessions)}"
+                sent += 1
+        result = f"Отправлено: {sent} · получено копий: {received}"
+        if conflicts:
+            result += f" · чатов с разошедшимися ветками: {conflicts}"
+        if skipped:
+            result += f" · файлов, которые не удалось сравнить: {skipped}"
+        self.clean_cache(current)
+        return result
 
     def unpublish(self, identifiers: set[str], progress) -> str:
         current = self.own_files()

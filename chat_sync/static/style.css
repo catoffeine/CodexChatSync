@@ -247,6 +247,29 @@ input[type="checkbox"]:disabled { cursor: default; opacity: .46; }
 .tag { font: .76rem var(--mono); border: 1px solid var(--line); border-radius: .34rem; padding: .2rem .38rem; }
 .conversation-actions { display: flex; flex-wrap: wrap; gap: .42rem; margin-top: .65rem; }
 .tag.synced { border-color: #566e58; background: #293830; }
+.tag.branch-tag { border-color: #8a621e; color: #edc684; }
+.branch-controls, .branch-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem;
+  margin-top: .65rem;
+  font-size: .8rem;
+  color: var(--muted);
+}
+.branch-controls select, .branch-command input, .continue-folder input {
+  max-width: 100%;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  padding: .32rem .45rem;
+}
+.branch-controls label { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+.branch-controls select { min-width: 0; max-width: min(17rem, 68vw); }
+.branch-command input { flex: 1 1 19rem; font-family: var(--mono); min-width: 0; }
+.continue-folder { display: grid; gap: .45rem; margin: .75rem 0; font-size: .88rem; }
+.continue-folder input { width: 100%; font-family: var(--mono); }
 .transcript { overflow: auto; padding: 1.2rem clamp(1.05rem, 3.2vw, 2.8rem) 2rem; scrollbar-color: #6c564c transparent; }
 .message { padding: 1rem 1.16rem 1.05rem; background: var(--surface); border: 1px solid var(--line); border-radius: .8rem; margin: 0 auto .85rem; max-width: 58rem; }
 .message.user { background: #32252a; border-color: #693f4d; }

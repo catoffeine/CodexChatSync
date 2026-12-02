@@ -14,7 +14,7 @@ const views = [
 const state = {
   library: null, project: "", view: "all", current: null, chat: null,
   running: false, checkingCloud: false, rereadCloud: false, libraryRequest: 0, pendingAction: null,
-  deleteTarget: null, selectingProjects: false,
+  deleteTarget: null, selectingProjects: false, chatRequest: 0, preparingBranch: false,
 };
 
 function element(tag, className = "", text = "") {
@@ -81,7 +81,7 @@ function renderCloud(cloud) {
 }
 
 function renderSync(sync) {
-  const operations = {refresh: "Получение из облака", publish: "Публикация", "publish-shared": "Обновление облачных копий",
+  const operations = {sync: "Синхронизация с облаком", refresh: "Получение из облака", publish: "Публикация", "publish-shared": "Синхронизация с облаком",
     unpublish: "Снятие с синхронизации", delete: "Удаление сессии"};
   let label = "Ожидание";
   let variant = "";
@@ -163,6 +163,7 @@ function visibleChats() {
 }
 
 let projectMenu = null;
+let editingProject = null;
 
 function closeProjectMenu(restoreFocus = false) {
   if (!projectMenu) return;
@@ -181,16 +182,18 @@ function positionProjectMenu(menu, x, y) {
 
 async function openProjectMenu(key, trigger, x, y, keyboard = false) {
   closeProjectMenu();
-  const current = {key, trigger, path: ""};
+  const current = {key, trigger};
   projectMenu = current;
   const menu = byId("project-menu");
   const open = byId("project-open-folder");
   const copy = byId("project-copy-path");
+  const edit = byId("project-edit-folder");
   const message = byId("project-menu-message");
   menu.hidden = false;
   trigger.setAttribute("aria-expanded", "true");
   open.disabled = true;
   copy.disabled = true;
+  edit.disabled = true;
   copy.textContent = "Скопировать путь";
   message.textContent = "Чтение пути…";
   message.hidden = false;
@@ -199,9 +202,10 @@ async function openProjectMenu(key, trigger, x, y, keyboard = false) {
   try {
     const location = await api(`/api/project-folder?${new URLSearchParams({key})}`);
     if (projectMenu !== current) return;
-    current.path = location.path;
+    current.location = location;
     open.disabled = !location.can_open;
     copy.disabled = !location.path;
+    edit.disabled = false;
     copy.textContent = location.path && !location.local ? "Скопировать путь с другого устройства" : "Скопировать путь";
     message.textContent = "Локальная папка недоступна.";
     message.hidden = location.can_open;
@@ -215,7 +219,7 @@ async function openProjectMenu(key, trigger, x, y, keyboard = false) {
   positionProjectMenu(menu, x, y);
 }
 
-async function copyProjectPath(path) {
+async function copyText(path, prompt = "Путь к папке проекта") {
   try {
     await navigator.clipboard.writeText(path);
     return true;
@@ -233,7 +237,7 @@ async function copyProjectPath(path) {
     } finally {
       field.remove();
     }
-    window.prompt("Путь к папке проекта", path);
+    window.prompt(prompt, path);
     return false;
   }
 }
@@ -351,6 +355,7 @@ function renderChatRow(chat) {
     element("span", kind, label),
     element("time", "", chat.date),
   );
+  if (chat.branch_count > 1) info.insertBefore(element("span", "tag branch-tag", `Ветки: ${chat.branch_count}`), info.lastChild);
   open.append(element("span", "chat-title", chat.title), info);
   open.addEventListener("click", () => {
     void openChat(chat.id, true);
@@ -383,12 +388,13 @@ function renderSelection(visible) {
   byId("delete-selected").textContent = `Удалить выбранные чаты · ${deletions}`;
   byId("delete-selected").hidden = deletions === 0;
   byId("delete-selected").disabled = state.running;
-  byId("publish").textContent = `Синхронизировать · ${uploads}`;
   byId("unpublish").textContent = `Снять с синхронизации · ${removals}`;
-  byId("publish").hidden = uploads === 0;
   byId("unpublish").hidden = removals === 0;
-  byId("publish").disabled = state.running;
   byId("unpublish").disabled = state.running;
+  const sync = byId("sync-shared");
+  sync.textContent = uploads ? `Синхронизировать · ${uploads}` : "Синхронизировать";
+  sync.title = uploads ? "Синхронизировать отмеченные локальные чаты" : "Получить облачные копии и обновить опубликованные чаты";
+  sync.disabled = state.running || state.preparingBranch;
 }
 
 function renderList() {
@@ -423,8 +429,6 @@ function render() {
   renderNavigation();
   renderList();
   byId("scan").disabled = state.running;
-  byId("refresh").disabled = state.running;
-  byId("sync-shared").disabled = state.running;
   renderChatActions();
   const {total, shared_count: shared, skipped} = state.library;
   byId("status-summary").textContent = `Сессий: ${total} · опубликовано: ${shared}${skipped ? ` · пропущено: ${skipped}` : ""}`;
@@ -561,34 +565,63 @@ function renderTranscript() {
 
 function renderChatActions() {
   const chat = state.chat?.id === state.current ? state.chat : null;
-  byId("chat-actions").hidden = !chat || !(chat.local || chat.can_remove || chat.can_delete);
-  byId("chat-publish").hidden = !chat?.local;
-  byId("chat-publish").textContent = chat?.can_remove ? "Обновить в облаке" : "Синхронизировать";
-  byId("chat-publish").disabled = state.running;
+  byId("chat-actions").hidden = !chat || !(chat.can_remove || chat.can_delete);
   byId("chat-unpublish").hidden = !chat?.can_remove;
   byId("chat-delete").hidden = !chat?.can_delete;
   byId("chat-unpublish").disabled = state.running;
   byId("chat-delete").disabled = state.running;
+  byId("branch-continue").disabled = state.running || state.preparingBranch;
+}
+
+function preferredBranch(id, branch) {
+  const key = `chat-sync-branch:${device}:${id}`;
+  try {
+    if (branch) localStorage.setItem(key, branch);
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function renderBranches(chat) {
+  const versions = chat.branches || [];
+  const multiple = versions.length > 1;
+  byId("branches").hidden = !versions.length || (!multiple && chat.source_local);
+  byId("branch-continue").textContent = chat.source_local ? "Продолжить в Codex" : "Импортировать в Codex";
+  byId("branch-select").closest("label").hidden = !multiple;
+  const saved = preferredBranch(chat.id);
+  const preferred = versions.find((branch) => branch.id === saved)?.id || versions[0]?.id;
+  byId("branch-select").replaceChildren(...versions.map((branch, index) => {
+    const time = new Date(branch.updated * 1000).toLocaleString("ru", {dateStyle: "short", timeStyle: "short"});
+    const source = branch.local ? "Локальная" : `Облако · ${branch.device}`;
+    const label = branch.id === preferred ? `Основная · ${source}` : source;
+    return new Option(`${index + 1}. ${label} · ${time}`, branch.id, false, branch.id === chat.branch);
+  }));
+  byId("branch-prefer").hidden = !multiple || preferred === chat.branch;
 }
 
 function closeChat() {
+  state.chatRequest += 1;
   state.current = null;
   state.chat = null;
   byId("reader-empty").hidden = false;
   byId("conversation").hidden = true;
+  byId("branch-command").hidden = true;
   for (const id of ["chat-title", "chat-cwd", "chat-project", "chat-meta", "transcript"]) {
     byId(id).replaceChildren();
   }
   renderChatActions();
 }
 
-async function openChat(id, reveal = false) {
+async function openChat(id, reveal = false, branch = preferredBranch(id)) {
+  const version = ++state.chatRequest;
   state.current = id;
   renderChatActions();
   try {
-    const chat = await api(`/api/chats/${encodeURIComponent(id)}`);
-    if (state.current !== id) return;
-    const sameChat = state.chat?.id === id;
+    const suffix = branch ? `?branch=${encodeURIComponent(branch)}` : "";
+    const chat = await api(`/api/chats/${encodeURIComponent(id)}${suffix}`);
+    if (version !== state.chatRequest) return;
+    const sameBranch = state.chat?.id === id && state.chat?.branch === chat.branch;
     state.chat = chat;
     byId("reader-empty").hidden = true;
     byId("conversation").hidden = false;
@@ -597,17 +630,22 @@ async function openChat(id, reveal = false) {
     byId("chat-cwd").textContent = chat.cwd;
     byId("chat-cwd").hidden = !chat.cwd;
     const tags = [element("span", "tag", chat.device), element("span", "tag", chat.date)];
-    if (chat.local) tags.push(element("span", "tag", "Исходная сессия"));
+    if (chat.source_local) tags.push(element("span", "tag", "Локальная версия"));
+    if (chat.branch_count > 1) tags.push(element("span", "tag branch-tag", `Ветки: ${chat.branch_count}`));
     for (const owner of chat.owners) tags.push(element("span", "tag synced", `Облако · ${owner}`));
     byId("chat-meta").replaceChildren(...tags);
     renderChatActions();
+    renderBranches(chat);
     renderTranscript();
-    if (!sameChat) byId("transcript").scrollTop = 0;
+    if (!sameBranch) {
+      byId("transcript").scrollTop = 0;
+      byId("branch-command").hidden = true;
+    }
     if (reveal && matchMedia("(max-width: 770px)").matches) {
       byId("conversation").scrollIntoView({block: "start"});
     }
   } catch (error) {
-    if (state.current !== id) return;
+    if (version !== state.chatRequest) return;
     closeChat();
     status(error.message, true);
     render();
@@ -655,7 +693,7 @@ async function startJob(action, ids = [], hold = undefined) {
 }
 
 function askConfirmation(action, chats = [...selected.values()]) {
-  const upload = action === "publish";
+  const upload = action === "sync";
   const ids = chats
     .filter((chat) => upload ? chat.local : chat.can_remove)
     .map((chat) => chat.id);
@@ -664,17 +702,13 @@ function askConfirmation(action, chats = [...selected.values()]) {
     status("За одну операцию можно выбрать до 500 сессий.", true);
     return;
   }
-  const update = upload && chats.length === 1 && chats[0].can_remove;
   state.pendingAction = {action, ids};
-  byId("confirm-title").textContent = update ? "Обновить облачную копию?"
-    : upload ? "Опубликовать выбранные чаты?" : "Снять выбранные чаты?";
-  byId("confirm-text").textContent = update
-    ? "Последняя сохранённая версия чата заменит облачную копию этого устройства."
-    : upload
-      ? `Сессий: ${ids.length}. Полные транскрипты будут зашифрованы и отправлены в S3. Повторная публикация обновляет облачную копию.`
-      : `Сессий: ${ids.length}. Облачные копии устройства ${device} будут удалены. Исходные чаты останутся на диске.`;
+  byId("confirm-title").textContent = upload ? "Синхронизировать выбранные чаты?" : "Снять выбранные чаты?";
+  byId("confirm-text").textContent = upload
+    ? `Сессий: ${ids.length}. Приложение сравнит их с облаком. Новые версии будут зашифрованы и отправлены в S3.`
+    : `Сессий: ${ids.length}. Облачные копии устройства ${device} будут удалены. Исходные чаты останутся на диске.`;
   const button = byId("confirm-action");
-  button.textContent = update ? "Обновить" : upload ? "Опубликовать" : "Снять с синхронизации";
+  button.textContent = upload ? "Синхронизировать" : "Снять с синхронизации";
   button.className = upload ? "button primary" : "button danger";
   byId("confirm").showModal();
   byId("cancel").focus();
@@ -703,8 +737,9 @@ function openDeleteDialog(target, title, name, description, items = []) {
 
 function askDelete(chat) {
   if (state.running || !chat?.can_delete) return;
-  openDeleteDialog({id: chat.id}, "Удалить сессию навсегда?", chat.title,
-    "Будут удалены исходник Codex, его дочерние сессии, локальный кэш и облачные копии этого устройства. Если в облаке есть копия другого устройства, удаление остановится. Действие необратимо.");
+  const scope = chat.branch_count > 1 ? "Это действие относится ко всему чату и его веткам. " : "";
+  openDeleteDialog({id: chat.id}, "Удалить сессию навсегда?", chat.title, scope
+    + "Будут удалены исходник Codex, его дочерние сессии, локальный кэш и облачные копии этого устройства. Если в облаке есть копия другого устройства, удаление остановится. Действие необратимо.");
 }
 
 function askDeleteSelected() {
@@ -716,7 +751,7 @@ function askDeleteSelected() {
     return;
   }
   openDeleteDialog({ids: chats.map((chat) => chat.id)}, "Удалить выбранные чаты?", `Чатов: ${chats.length}`,
-    "Будут удалены исходники выбранных чатов, их локальный кэш и облачные копии этого устройства. Если есть дочерние чаты, отметьте их тоже.",
+    "Будут удалены исходники выбранных чатов, включая их ветки в локальном кэше и облачные копии этого устройства. Если есть дочерние чаты, отметьте их тоже.",
     chats.map((chat) => `${chat.project} · ${chat.title}`));
 }
 
@@ -784,16 +819,75 @@ byId("clear-selection").addEventListener("click", () => {
 });
 byId("check-cloud").addEventListener("click", () => { void checkCloud(true); });
 byId("scan").addEventListener("click", () => { void startJob("scan"); });
-byId("refresh").addEventListener("click", () => { void startJob("refresh"); });
-byId("sync-shared").addEventListener("click", () => { void startJob("publish-shared"); });
-byId("delete-selected").addEventListener("click", askDeleteSelected);
-byId("publish").addEventListener("click", () => { askConfirmation("publish"); });
-byId("unpublish").addEventListener("click", () => { askConfirmation("unpublish"); });
-byId("chat-publish").addEventListener("click", () => {
-  if (state.chat?.local) askConfirmation("publish", [state.chat]);
+byId("sync-shared").addEventListener("click", () => {
+  if ([...selected.values()].some((chat) => chat.local)) askConfirmation("sync");
+  else void startJob("sync");
 });
+byId("delete-selected").addEventListener("click", askDeleteSelected);
+byId("unpublish").addEventListener("click", () => { askConfirmation("unpublish"); });
 byId("chat-unpublish").addEventListener("click", () => {
   if (state.chat?.can_remove) askConfirmation("unpublish", [state.chat]);
+});
+byId("branch-select").addEventListener("change", (event) => {
+  if (state.chat) void openChat(state.chat.id, false, event.target.value);
+});
+byId("branch-prefer").addEventListener("click", () => {
+  if (!state.chat) return;
+  if (preferredBranch(state.chat.id, state.chat.branch) === state.chat.branch) {
+    renderBranches(state.chat);
+    status("Основная ветка сохранена.");
+  } else {
+    status("Браузер не сохранил выбор ветки.", true);
+  }
+});
+const continueDialog = byId("continue-dialog");
+byId("branch-continue").addEventListener("click", () => {
+  if (state.running || state.preparingBranch || state.chat?.id !== state.current) return;
+  byId("continue-title").textContent = byId("branch-continue").textContent;
+  byId("continue-cwd").value = state.chat.local_folder || "";
+  byId("continue-error").hidden = true;
+  continueDialog.showModal();
+  byId("continue-cwd").select();
+});
+byId("continue-cancel").addEventListener("click", () => continueDialog.close());
+continueDialog.addEventListener("cancel", (event) => {
+  if (state.preparingBranch) event.preventDefault();
+});
+byId("continue-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (state.running || state.preparingBranch || state.chat?.id !== state.current) return;
+  const {id, branch} = state.chat;
+  const field = byId("continue-cwd");
+  const controls = [field, byId("continue-cancel"), byId("continue-submit")];
+  const cwd = field.value;
+  const errorMessage = byId("continue-error");
+  errorMessage.hidden = true;
+  state.preparingBranch = true;
+  for (const control of controls) control.disabled = true;
+  byId("branch-command").hidden = true;
+  render();
+  try {
+    const result = await api(`/api/chats/${encodeURIComponent(id)}/continue`, {branch, cwd});
+    continueDialog.close();
+    if (state.chat?.id === id && state.chat.branch === branch) {
+      byId("resume-command").value = result.command;
+      byId("branch-command").hidden = false;
+      byId("resume-command").select();
+    }
+    await loadLibrary().catch(() => {});
+    status("Продолжение подготовлено в новой сессии Codex.");
+  } catch (error) {
+    errorMessage.textContent = error.message;
+    errorMessage.hidden = false;
+  } finally {
+    state.preparingBranch = false;
+    for (const control of controls) control.disabled = false;
+    if (continueDialog.open) field.focus();
+    render();
+  }
+});
+byId("copy-resume-command").addEventListener("click", async () => {
+  if (await copyText(byId("resume-command").value, "Команда для терминала")) status("Команда скопирована.");
 });
 byId("project-open-folder").addEventListener("click", async () => {
   if (!projectMenu) return;
@@ -807,10 +901,54 @@ byId("project-open-folder").addEventListener("click", async () => {
   }
 });
 byId("project-copy-path").addEventListener("click", async () => {
-  if (!projectMenu?.path) return;
-  const {path} = projectMenu;
+  const path = projectMenu?.location?.path;
+  if (!path) return;
   closeProjectMenu(true);
-  if (await copyProjectPath(path)) status("Путь скопирован.");
+  if (await copyText(path)) status("Путь скопирован.");
+});
+const projectFolderDialog = byId("project-folder-dialog");
+byId("project-edit-folder").addEventListener("click", () => {
+  if (!projectMenu?.location) return;
+  const {key, location} = projectMenu;
+  editingProject = key;
+  closeProjectMenu(true);
+  const input = byId("project-folder-input");
+  input.value = location.local ? location.path : "";
+  byId("project-folder-reset").hidden = !location.manual;
+  byId("project-folder-error").hidden = true;
+  projectFolderDialog.showModal();
+  input.select();
+});
+byId("project-folder-cancel").addEventListener("click", () => projectFolderDialog.close());
+projectFolderDialog.addEventListener("cancel", (event) => {
+  if (byId("project-folder-save").disabled) event.preventDefault();
+});
+async function saveProjectFolder(cwd) {
+  const key = editingProject;
+  const input = byId("project-folder-input");
+  const errorMessage = byId("project-folder-error");
+  const controls = [input, ...projectFolderDialog.querySelectorAll("button")];
+  errorMessage.hidden = true;
+  for (const control of controls) control.disabled = true;
+  try {
+    const location = await api("/api/project-folder", {key, cwd});
+    if (state.chat?.project_key === key) {
+      state.chat.local_folder = location.can_open || location.manual ? location.path : "";
+    }
+    projectFolderDialog.close();
+    status(cwd === null ? "Папка проекта определяется автоматически." : "Папка проекта сохранена.");
+  } catch (error) {
+    errorMessage.textContent = error.message;
+    errorMessage.hidden = false;
+  } finally {
+    for (const control of controls) control.disabled = false;
+    if (projectFolderDialog.open) input.focus();
+  }
+}
+byId("project-folder-reset").addEventListener("click", () => { void saveProjectFolder(null); });
+byId("project-folder-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void saveProjectFolder(byId("project-folder-input").value);
 });
 byId("project-menu").addEventListener("keydown", (event) => {
   if (event.key === "Escape") {

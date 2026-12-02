@@ -18,8 +18,7 @@
     <div class="top-actions">
       <span class="device"><span class="device-dot"></span>{{ device }}</span>
       <button id="scan" class="button secondary" type="button">Перечитать</button>
-      <button id="refresh" class="button secondary" type="button">Получить из облака</button>
-      <button id="sync-shared" class="button primary" type="button" title="Обновить чаты, уже опубликованные с этого устройства">Синхронизировать</button>
+      <button id="sync-shared" class="button primary" type="button">Синхронизировать</button>
     </div>
   </header>
 
@@ -113,7 +112,6 @@
           <button type="button" class="text-button" id="clear-selection">Сбросить</button>
         </div>
         <div class="selection-actions">
-          <button type="button" id="publish" class="button primary"></button>
           <button type="button" id="unpublish" class="button secondary"></button>
           <button type="button" id="delete-selected" class="button danger" hidden></button>
         </div>
@@ -135,8 +133,17 @@
           <h2 id="chat-title"></h2>
           <p id="chat-cwd" class="cwd"></p>
           <div class="conversation-meta" id="chat-meta"></div>
+          <div class="branch-controls" id="branches" hidden>
+            <label>Ветка <select id="branch-select"></select></label>
+            <button class="button secondary compact" id="branch-prefer" type="button">Сделать основной</button>
+            <button class="button secondary compact" id="branch-continue" type="button">Продолжить в Codex</button>
+          </div>
+          <div class="branch-command" id="branch-command" hidden>
+            <label for="resume-command">Команда для терминала</label>
+            <input id="resume-command" readonly>
+            <button class="button secondary compact" id="copy-resume-command" type="button">Копировать</button>
+          </div>
           <div class="conversation-actions" id="chat-actions" hidden>
-            <button class="button secondary compact" id="chat-publish" type="button">Синхронизировать</button>
             <button class="button secondary compact" id="chat-unpublish" type="button">Снять с синхронизации</button>
             <button class="button danger compact" id="chat-delete" type="button">Удалить навсегда</button>
           </div>
@@ -154,6 +161,7 @@
   <div class="project-menu" id="project-menu" role="menu" aria-label="Действия с папкой проекта" tabindex="-1" hidden>
     <button id="project-open-folder" type="button" role="menuitem">Открыть папку</button>
     <button id="project-copy-path" type="button" role="menuitem">Скопировать путь</button>
+    <button id="project-edit-folder" type="button" role="menuitem">Изменить папку проекта</button>
     <p id="project-menu-message" role="status" hidden></p>
   </div>
 
@@ -164,6 +172,37 @@
       <button class="button secondary" id="cancel" type="button">Отмена</button>
       <button class="button primary" id="confirm-action" type="button"></button>
     </div>
+  </dialog>
+  <dialog id="project-folder-dialog" aria-labelledby="project-folder-title">
+    <form id="project-folder-form">
+      <h2 id="project-folder-title">Папка проекта</h2>
+      <label class="continue-folder">
+        Локальная папка
+        <input id="project-folder-input" required autocomplete="off" spellcheck="false" aria-describedby="project-folder-hint">
+      </label>
+      <p id="project-folder-hint">Chat Sync будет открывать эту папку и предлагать её при импорте чатов проекта на этом устройстве.</p>
+      <p class="delete-error" id="project-folder-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button secondary" id="project-folder-reset" type="button">Определять автоматически</button>
+        <button class="button secondary" id="project-folder-cancel" type="button">Отмена</button>
+        <button class="button primary" id="project-folder-save" type="submit">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="continue-dialog" aria-labelledby="continue-title">
+    <form id="continue-form">
+      <h2 id="continue-title">Продолжить в Codex</h2>
+      <label class="continue-folder">
+        Папка проекта на этом устройстве
+        <input id="continue-cwd" required autocomplete="off" spellcheck="false" aria-describedby="continue-hint">
+      </label>
+      <p id="continue-hint">Укажи путь к существующей папке. Она станет рабочей папкой новой сессии.</p>
+      <p class="delete-error" id="continue-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button secondary" id="continue-cancel" type="button">Отмена</button>
+        <button class="button primary" id="continue-submit" type="submit">Создать сессию</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
     <h2 id="delete-title">Удалить сессию навсегда?</h2>
